@@ -227,6 +227,7 @@ class PlexHistoryImporter:
         self._metadata_cache: dict[str, dict] = {}
         self._movie_records: list[dict] = []
         self._episode_records: list[dict] = []
+        self._native_episode_coords: dict[str, dict] = {}
         self._movie_ids: set[str] = set()
         self._tv_ids: set[str] = set()
         # Plays already stored for these items, used for a windowed (not
@@ -2774,6 +2775,7 @@ class PlexHistoryImporter:
             self.summary_counts["created"] += 1
 
         logger.info("Bulk importing tv entries: %d", len(self._episode_records))
+        self._collect_native_episode_coordinates()
         for record in sorted(
             self._episode_records,
             key=lambda item: item["watched_at"],
@@ -3116,6 +3118,15 @@ class PlexHistoryImporter:
             f"{record['series_title'] or tv_metadata.get('title')} "
             f"S{int(record['season_number']):02d}E{int(record['episode_number']):02d}"
         )
+        if record.pop("_remap_collision", None):
+            self.warnings.append(
+                f"{item_identifier}: not found in {Sources.TMDB.label} with ID "
+                f"{record['tmdb_id']} - carrying it into the next season would "
+                "land on an episode you also watched in Plex, so it was "
+                "skipped. Set an episode order for this show to map it.",
+            )
+            self.summary_counts["skipped_numbering_mismatch"] += 1
+            return None
         self.warnings.append(
             f"{item_identifier}: not found in {Sources.TMDB.label} with ID "
             f"{record['tmdb_id']} - Plex/TVDB and TMDB likely split this "
@@ -3166,13 +3177,70 @@ class PlexHistoryImporter:
         )
 
     def _remap_episode_via_cumulative_numbering(self, record: dict, tv_metadata: dict):
-        """Carry a TVDB-numbered episode into the right TMDB split season."""
-        return episode_remap.remap_via_cumulative_numbering(
+        """Carry a TVDB-numbered episode into the right TMDB split season.
+
+        Carrying is only safe when TMDB really splits a season. When TMDB
+        simply lacks the episode (My Name Is Earl S3E19 on TMDB's 18-episode
+        season) the carried number is a different episode, and if Plex also
+        has that one, both plays land on it. Each full "new" import then
+        re-adds whichever play Floppy does not hold. So the carry is dropped
+        when it lands on an episode Plex also has, unless TMDB has more
+        seasons than Plex reaches, which is what a split looks like.
+        """
+        remapped = episode_remap.remap_via_cumulative_numbering(
             record["season_number"],
             record["episode_number"],
             tv_metadata,
             self._season_loader(record),
         )
+        if remapped is None:
+            return None
+
+        target_season, target_episode, _ = remapped
+        native = self._native_episode_coords.get(str(record["tmdb_id"]))
+        if not native or (target_season, target_episode) not in native["coords"]:
+            return remapped
+
+        tmdb_seasons = [
+            season.get("season_number")
+            for season in (tv_metadata.get("related") or {}).get("seasons") or []
+            if isinstance(season.get("season_number"), int)
+            and season.get("season_number") > 0
+        ]
+        if tmdb_seasons and max(tmdb_seasons) > native["max_season"]:
+            return remapped
+
+        logger.info(
+            "Not carrying Plex episode %s S%sE%s to TMDB S%sE%s: Plex also has "
+            "that episode",
+            record["tmdb_id"],
+            record["season_number"],
+            record["episode_number"],
+            target_season,
+            target_episode,
+        )
+        record["_remap_collision"] = True
+        return None
+
+    def _collect_native_episode_coordinates(self):
+        """Record each show's episode numbers as Plex reported them.
+
+        Taken before any remap, so a carried episode can tell whether Plex
+        also has a play at the number it would move to.
+        """
+        self._native_episode_coords = {}
+        for record in self._episode_records:
+            try:
+                season_number = int(record["season_number"])
+                episode_number = int(record["episode_number"])
+            except (TypeError, ValueError):
+                continue
+            entry = self._native_episode_coords.setdefault(
+                str(record["tmdb_id"]),
+                {"coords": set(), "max_season": 0},
+            )
+            entry["coords"].add((season_number, episode_number))
+            entry["max_season"] = max(entry["max_season"], season_number)
 
     def _get_anibridge_mapping_data(self):
         """Load AniBridge mappings once for this import, failing open."""

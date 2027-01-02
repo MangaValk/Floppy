@@ -1381,6 +1381,87 @@ class TestPlexAnimeImportRouting(TestCase):
             any("not found" in warning for warning in importer.warnings),
         )
 
+    @patch("integrations.webhooks.anime_mappings.fetch_mapping_data", return_value={})
+    @patch("integrations.imports.plex.app.providers.tvdb.enabled", return_value=False)
+    def test_cumulative_remap_skipped_when_it_lands_on_a_watched_episode(
+        self,
+        _mock_tvdb_enabled,
+        _mock_mapping_data,
+    ):
+        """TVDB S3E19 must not become TMDB S4E1 when Plex also has S4E1.
+
+        TMDB ends season 3 at episode 18 and has the same seasons as Plex, so
+        S3E19 is missing on TMDB, not split into season 4.
+        """
+        importer = self._importer()
+        overflow = self._record("tmdb-earl", 3, 19, series_title="Earl")
+        real = self._record("tmdb-earl", 4, 1, series_title="Earl")
+        real["watched_at"] = overflow["watched_at"] + timezone.timedelta(hours=3)
+        importer._episode_records = [overflow, real]
+        metadata = self._metadata(
+            "tmdb-earl",
+            "Earl",
+            seasons={3: range(1, 19), 4: range(1, 28)},
+        )
+        metadata["related"] = {
+            "seasons": [
+                {"season_number": 3, "episode_count": 18},
+                {"season_number": 4, "episode_count": 27},
+            ],
+        }
+        importer._tv_metadata_cache = {"tmdb-earl": metadata}
+
+        importer._build_bulk_media()
+
+        episodes = importer.bulk_media[MediaTypes.EPISODE.value]
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0].item.season_number, 4)
+        self.assertEqual(episodes[0].item.episode_number, 1)
+        self.assertEqual(episodes[0].end_date, real["watched_at"])
+        self.assertTrue(
+            any("also watched in Plex" in warning for warning in importer.warnings),
+        )
+
+    @patch("integrations.webhooks.anime_mappings.fetch_mapping_data", return_value={})
+    @patch("integrations.imports.plex.app.providers.tvdb.enabled", return_value=False)
+    def test_cumulative_remap_kept_for_split_season_despite_overlap(
+        self,
+        _mock_tvdb_enabled,
+        _mock_mapping_data,
+    ):
+        """A real split still carries over when TMDB has more seasons than Plex."""
+        importer = self._importer()
+        overflow = self._record("tmdb-demon", 2, 8, series_title="Demon Slayer")
+        native = self._record("tmdb-demon", 3, 1, series_title="Demon Slayer")
+        native["watched_at"] = overflow["watched_at"] + timezone.timedelta(days=1)
+        importer._episode_records = [overflow, native]
+        metadata = self._metadata(
+            "tmdb-demon",
+            "Demon Slayer",
+            seasons={2: range(1, 8), 3: range(1, 12), 4: range(1, 12)},
+        )
+        metadata["related"] = {
+            "seasons": [
+                {"season_number": 1, "episode_count": 26},
+                {"season_number": 2, "episode_count": 7},
+                {"season_number": 3, "episode_count": 11},
+                {"season_number": 4, "episode_count": 11},
+            ],
+        }
+        importer._tv_metadata_cache = {"tmdb-demon": metadata}
+
+        importer._build_bulk_media()
+
+        episodes = importer.bulk_media[MediaTypes.EPISODE.value]
+        carried = [
+            episode
+            for episode in episodes
+            if episode.end_date == overflow["watched_at"]
+        ]
+        self.assertEqual(len(carried), 1)
+        self.assertEqual(carried[0].item.season_number, 3)
+        self.assertEqual(carried[0].item.episode_number, 1)
+
     @patch(
         "integrations.webhooks.anime_mappings.fetch_mapping_data",
         return_value={
